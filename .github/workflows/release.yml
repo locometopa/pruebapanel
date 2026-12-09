@@ -1,0 +1,81 @@
+name: Release automatica
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Leer la version del proyecto
+        id: ver
+        shell: pwsh
+        run: |
+          $v = ''
+          if (Test-Path version.py) {
+            $m = Select-String -Path version.py -Pattern '__version__\s*=\s*["''](.+?)["'']' | Select-Object -First 1
+            if ($m) { $v = $m.Matches[0].Groups[1].Value }
+          }
+          if (-not $v) {
+            $cs = Get-ChildItem -Recurse -Filter *.csproj | Where-Object { $_.FullName -notmatch '\\(bin|obj|node_modules)\\' } | Select-Object -First 1
+            if ($cs) {
+              $m = Select-String -Path $cs.FullName -Pattern '<Version>(.+?)</Version>' | Select-Object -First 1
+              if ($m) { $v = $m.Matches[0].Groups[1].Value }
+            }
+          }
+          if (-not $v -and (Test-Path VERSION)) { $v = (Get-Content VERSION -Raw).Trim() }
+          if (-not $v) { throw 'No encuentro la version (version.py, <Version> en el .csproj o archivo VERSION).' }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "tag=v$v" >> $env:GITHUB_OUTPUT
+
+      - name: Comprobar si la release ya existe
+        id: existe
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view '${{ steps.ver.outputs.tag }}' *> $null
+          if ($LASTEXITCODE -eq 0) { 'existe=true' >> $env:GITHUB_OUTPUT } else { 'existe=false' >> $env:GITHUB_OUTPUT }
+
+      - name: Compilar y publicar
+        if: steps.existe.outputs.existe == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.ver.outputs.tag }}'
+          $archivos = @()
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $cs = Get-ChildItem -Recurse -Filter *.csproj | Where-Object { $_.FullName -notmatch '\\(bin|obj|node_modules)\\' } | Select-Object -First 1
+          $py = @('main.py', 'app.py', 'arranque.py') | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($cs) {
+            dotnet publish $cs.FullName -c Release -r win-x64 --self-contained false -o dist/net
+            if ($LASTEXITCODE -ne 0) { throw 'dotnet publish fallo' }
+            $zip = "dist/$($cs.BaseName)-$tag.zip"
+            Compress-Archive -Path 'dist/net/*' -DestinationPath $zip
+            $archivos += $zip
+          } elseif ($py) {
+            if (Test-Path requirements.txt) { pip install -r requirements.txt }
+            pip install pyinstaller
+            if ($LASTEXITCODE -ne 0) { throw 'pip fallo' }
+            $pi = @('--noconfirm', '--onefile', '--distpath', 'dist', '--workpath', 'build', '--specpath', 'build')
+            if ($py -eq 'arranque.py') {
+              $pi += '--windowed'
+              foreach ($d in @('assets', 'tessdata')) { if (Test-Path $d) { $pi += @('--add-data', "$d;$d") } }
+            }
+            pyinstaller @pi $py
+            if ($LASTEXITCODE -ne 0) { throw 'pyinstaller fallo' }
+            $exe = Get-ChildItem dist -Filter *.exe | Select-Object -First 1
+            if (-not $exe) { throw 'pyinstaller no genero ningun .exe' }
+            $archivos += $exe.FullName
+          } else {
+            throw 'No se compilar este proyecto: no hay .csproj ni main.py, app.py o arranque.py.'
+          }
+          gh release create $tag @archivos --title $tag --notes "Compilada automaticamente desde el commit $env:GITHUB_SHA." --latest
