@@ -37,12 +37,15 @@ jobs:
 
       - name: Comprobar si la release ya existe
         id: existe
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view '${{ steps.ver.outputs.tag }}' *> $null
-          if ($LASTEXITCODE -eq 0) { 'existe=true' >> $env:GITHUB_OUTPUT } else { 'existe=false' >> $env:GITHUB_OUTPUT }
+          if gh release view "${{ steps.ver.outputs.tag }}" >/dev/null 2>&1; then
+            echo "existe=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "existe=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Compilar y publicar
         if: steps.existe.outputs.existe == 'false'
